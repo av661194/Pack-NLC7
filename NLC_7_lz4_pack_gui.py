@@ -332,7 +332,7 @@ class PackerApp(tk.Tk):
         
         #чекбокс с настройками сжатия
         self.var_solid = tk.BooleanVar(value=False)
-        self.chk_solid = ttk.Checkbutton(opts, text="Сплошной режим (alpet / 0x1032)", variable=self.var_solid)
+        self.chk_solid = ttk.Checkbutton(opts, text="Сплошной режим (0x1032)", variable=self.var_solid)
         self.chk_solid.pack(side="left", padx=(12, 0))
 
         # Кнопки управления процессом
