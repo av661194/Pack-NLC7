@@ -77,7 +77,7 @@ def wrap_lz4(data: bytes) -> bytes:
 # ==============================================================================
 # СЕКЦИЯ 3: ЯДРО СБОРКИ МНОГОТОМНОГО АРХИВА (.DB / .XDB)
 # ==============================================================================
-def _write_single_volume(out_file: str, vol_records: list, vol_data: bytearray, compress_table: bool, no_compress: bool):
+def _write_single_volume(out_file: str, vol_records: list, vol_data: bytearray, compress_table: bool, no_compress: bool, solid_mode: bool = False):
     """Записывает один готовый том архива NLC 7 (Чанк 1 -> USERDATA -> Чанк 0)."""
     # Собираем уникальные папки (включая все родительские) только для файлов этого тома
     vol_dirs = set()
@@ -96,18 +96,23 @@ def _write_single_volume(out_file: str, vol_records: list, vol_data: bytearray, 
             body_len = 22 + len(name_bytes)
             dir_header = (b"\x00" * 12) + (b"\xff" * 8)
             tbl.extend(struct.pack("<HH", body_len, 0x81) + dir_header + name_bytes)
-
-        for rel_path, real_size, comp_size, crc, mtime, r_off in vol_records:
-            name_bytes = rel_path.encode("cp1251")
-            body_len = 26 + len(name_bytes)
-            size_field = body_len - 4
-            abs_offset = base_data_offset + r_off
-            file_flags = 0x0032 if comp_size < real_size else 0x0022
-            tbl.extend(
-                struct.pack("<HH", size_field, file_flags)
-                + struct.pack("<6I", real_size, comp_size, crc, mtime, 0, abs_offset)
-                + name_bytes
-            )
+            
+        if solid_mode == True:
+            for rel_path, real_size, comp_size, crc, mtime, r_off in vol_records:
+                nb = rel_path.encode("cp1251")
+                tbl.extend(struct.pack("<HH7I", 22 + len(nb), 0x1032, real_size, real_size, crc, mtime, 0, 0x80000002, r_off) + nb)
+        else:
+            for rel_path, real_size, comp_size, crc, mtime, r_off in vol_records:
+                name_bytes = rel_path.encode("cp1251")
+                body_len = 26 + len(name_bytes)
+                size_field = body_len - 4
+                abs_offset = base_data_offset + r_off
+                file_flags = 0x0032 if comp_size < real_size else 0x0022
+                tbl.extend(
+                    struct.pack("<HH", size_field, file_flags)
+                    + struct.pack("<6I", real_size, comp_size, crc, mtime, 0, abs_offset)
+                    + name_bytes
+                )
         return bytes(tbl)
 
     userdata_sig = b"USERDATA:ALIGN_CHUNK\x00\x00\x00\x00"
@@ -138,12 +143,13 @@ def _write_single_volume(out_file: str, vol_records: list, vol_data: bytearray, 
     with open(out_file, "wb") as out:
         out.write(struct.pack("<II", chunk1_id, len(chunk1_data)))
         out.write(chunk1_data)
+        if solid_mode:
+            solid_blob = wrap_lz4(bytes(vol_data))
+            out.write(struct.pack("<II", 0x80000002, len(solid_blob)) + solid_blob)
+        else:
+            out.write(struct.pack("<II", userdata_chunk_id, len(userdata_payload)) + userdata_payload)
+            out.write(struct.pack("<II", 0, len(vol_data)) + vol_data)
 
-        out.write(struct.pack("<II", userdata_chunk_id, len(userdata_payload)))
-        out.write(userdata_payload)
-
-        out.write(struct.pack("<II", 0, len(vol_data)))
-        out.write(vol_data)
 
 
 def build_archive(
@@ -154,6 +160,7 @@ def build_archive(
     max_vol_mb=DEFAULT_VOL_MB,
     progress_cb=None,
     stop_flag=None,
+    solid_mode: bool = False,
 ):
     """Сканирует папку, сжимает файлы и автоматически разбивает результат на тома."""
     src_dir = os.path.abspath(src_dir)
@@ -162,7 +169,7 @@ def build_archive(
 
     vol_limit_mb = normalize_volume_mb(max_vol_mb)
     vol_limit_bytes = vol_limit_mb * 1024 * 1024
-
+    
     files = []
     for root, _, fnames in os.walk(src_dir):
         for fn in fnames:
@@ -175,12 +182,11 @@ def build_archive(
     if progress_cb:
         progress_cb("init", (total_files, vol_limit_mb))
 
-    # Разбиваем поток упакованных файлов на тома по лимиту vol_limit_bytes
-    volumes = []  # список кортежей (vol_records, vol_data)
+    volumes = []
     cur_records = []
-    cur_data = bytearray()
-    cur_offset = 0
-    cur_table_est = 4096  # запас под заголовок, таблицу файлов и выравнивание 2048 байт
+    cur_data = bytearray(b"\x00" * 32) if solid_mode else bytearray()
+    cur_offset = len(cur_data)
+    cur_table_est = 4096
 
     for idx, (rel_path, full_path) in enumerate(files, 1):
         if stop_flag and stop_flag.is_set():
@@ -194,22 +200,31 @@ def build_archive(
         mtime = int(os.path.getmtime(full_path))
         ext = os.path.splitext(rel_path)[1].lower()
 
-        if no_compress or real_size < 64 or ext in NO_COMPRESS_EXT:
+        if solid_mode:
             packed = raw
+            pad = (-cur_offset) & 15
         else:
-            candidate = wrap_lz4(raw)
-            packed = candidate if len(candidate) < real_size else raw
+            pad = 0
+            if no_compress or real_size < 64 or ext in NO_COMPRESS_EXT:
+                packed = raw
+            else:
+                candidate = wrap_lz4(raw)
+                packed = candidate if len(candidate) < real_size else raw
 
         comp_size = len(packed)
-        rec_est = 30 + len(rel_path)
+        rec_est = 34 + len(rel_path)
 
-        # Если текущий том не пуст и добавление файла превысит лимит тома — закрываем текущий том
-        if cur_records and (cur_offset + comp_size + cur_table_est + rec_est > vol_limit_bytes):
+        if cur_records and (cur_offset + pad + comp_size + cur_table_est + rec_est > vol_limit_bytes):
             volumes.append((cur_records, cur_data))
             cur_records = []
-            cur_data = bytearray()
-            cur_offset = 0
+            cur_data = bytearray(b"\x00" * 32) if solid_mode else bytearray()
+            cur_offset = len(cur_data)
             cur_table_est = 4096
+            pad = 0
+
+        if pad:
+            cur_data.extend(b"\x00" * pad)
+            cur_offset += pad
 
         cur_data.extend(packed)
         cur_records.append((rel_path, real_size, comp_size, crc, mtime, cur_offset))
@@ -218,6 +233,7 @@ def build_archive(
 
         if progress_cb:
             progress_cb("step", (idx, total_files, rel_path))
+
 
     if cur_records or not volumes:
         volumes.append((cur_records, cur_data))
@@ -233,7 +249,7 @@ def build_archive(
         vol_path = make_volume_name(out_file, v_idx, total_vols)
         if progress_cb:
             progress_cb("vol", (v_idx + 1, total_vols, vol_path))
-        _write_single_volume(vol_path, v_recs, v_data, compress_table, no_compress)
+        _write_single_volume(vol_path, v_recs, v_data, compress_table, no_compress, solid_mode)
         created_files.append(vol_path)
 
     return created_files
@@ -313,6 +329,11 @@ class PackerApp(tk.Tk):
             variable=self.var_comp_table,
         )
         self.chk_comp_table.pack(side="left")
+        
+        #чекбокс с настройками сжатия
+        self.var_solid = tk.BooleanVar(value=False)
+        self.chk_solid = ttk.Checkbutton(opts, text="Сплошной режим (alpet / 0x1032)", variable=self.var_solid)
+        self.chk_solid.pack(side="left", padx=(12, 0))
 
         # Кнопки управления процессом
         btns = ttk.Frame(self, padding=10)
@@ -334,14 +355,19 @@ class PackerApp(tk.Tk):
         self.log = tk.Text(self, height=13, state="disabled")
         self.log.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
+
     def _on_mode_change(self):
-        """Блокирует и снимает галочку сжатия таблицы, если выбран режим 'Без сжатия'."""
+        """Блокирует и снимает галочки сжатия таблицы и сплошного режима при выборе 'Без сжатия'."""
         if self.var_no_comp.get():
             self.var_comp_table.set(False)
             self.chk_comp_table.configure(state="disabled")
+            self.var_solid.set(False)
+            self.chk_solid.configure(state="disabled")
         else:
             self.chk_comp_table.configure(state="normal")
             self.var_comp_table.set(True)
+            self.chk_solid.configure(state="normal")
+
 
     def _log(self, text: str):
         """Добавляет строку в окно лога и прокручивает его вниз."""
@@ -357,13 +383,13 @@ class PackerApp(tk.Tk):
             self.var_src.set(path)
             if not self.var_out.get():
                 parent = os.path.dirname(os.path.abspath(path))
-                self.var_out.set(os.path.join(parent, "gamedata.db0"))
+                self.var_out.set(os.path.join(parent, "gamedata.db_"))
 
     def _pick_out(self):
         """Диалог выбора пути и имени итогового .db / .xdb архива."""
         path = filedialog.asksaveasfilename(
             title="Сохранить архив как",
-            defaultextension=".db0",
+            defaultextension=".db_",
             filetypes=[("X-Ray archives", "*.db* *.xdb*"), ("All files", "*.*")],
         )
         if path:
@@ -417,6 +443,7 @@ class PackerApp(tk.Tk):
                 max_vol_mb=vol_mb,
                 progress_cb=cb,
                 stop_flag=self.stop_event,
+                solid_mode=self.var_solid.get(),
             )
             if created:
                 total_mb = sum(os.path.getsize(p) for p in created) / (1024 * 1024)
@@ -470,7 +497,7 @@ def main():
     if len(sys.argv) > 1:
         parser = argparse.ArgumentParser(description="Упаковщик gamedata в формат .db / .xdb для NLC 7 (LZ4F)")
         parser.add_argument("input_dir", help="Путь к исходной папке gamedata")
-        parser.add_argument("output_db", help="Имя выходного архива (например, gamedata.db0)")
+        parser.add_argument("output_db", help="Имя выходного архива (например, gamedata.db_)")
         parser.add_argument("--no-compress", action="store_true", help="Не сжимать файлы")
         parser.add_argument("--raw-table", action="store_true", help="Не сжимать таблицу файлов")
         parser.add_argument(
@@ -479,6 +506,8 @@ def main():
             default=DEFAULT_VOL_MB,
             help="Макс. размер тома в МБ (32..1920, по умолчанию 640)",
         )
+        #настройки сжатия
+        parser.add_argument("--solid", action="store_true")
         args = parser.parse_args()
         
         def cli_cb(kind, payload):
@@ -493,6 +522,7 @@ def main():
             no_compress=args.no_compress,
             max_vol_mb=args.split,
             progress_cb=cli_cb,
+            solid_mode=args.solid,
         )
         total_mb = sum(os.path.getsize(p) for p in created) / (1024 * 1024)
         print(f"Готово! Создано томов: {len(created)} ({total_mb:.2f} МБ)")
